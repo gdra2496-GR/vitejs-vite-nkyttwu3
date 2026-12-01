@@ -10,10 +10,12 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_ANON);
 /* ─────────────────────────────────────────────────────────────
    HELPERS
 ───────────────────────────────────────────────────────────── */
+// Montos en pesos colombianos: "COP 500.000" (sin signo $, para que nadie lo confunda con dólares)
 const COP = (n) =>
   new Intl.NumberFormat('es-CO', {
     style: 'currency',
     currency: 'COP',
+    currencyDisplay: 'code',
     maximumFractionDigits: 0,
   }).format(n || 0);
 
@@ -60,11 +62,19 @@ const CUPO = 100000;
 const EXCLUIDOS_GANANCIAS = [
   '1012424817', // Dana Serrano
 ];
-// Cupos del socio según su aporte mensual (se redondea a medio cupo: 150.000 = 1,5 cupos)
-const cuposDe = (m) => {
-  if (!m || EXCLUIDOS_GANANCIAS.includes(String(m.cedula || '').trim())) return 0;
-  return Math.max(0, Math.round(((m.monto_mensual || 0) / CUPO) * 2) / 2);
+// Aporte mensual del socio EN UN LAPSO (tabla cuotas_miembro = historial; nunca se sobrescribe un lapso cerrado).
+// Si no hay registro para ese lapso, se usa el valor actual del socio.
+const cuotaDe = (m, ciclo, cuotas) => {
+  const r = (cuotas || []).find((c) => c.miembro_id === m?.id && Number(c.ciclo) === Number(ciclo));
+  return r ? FROM_DB(r.monto_mensual) : FROM_DB(m?.monto_mensual || 0);
 };
+// Cupos a partir de un aporte mensual (se redondea a medio cupo: 150.000 = 1,5 cupos)
+const cuposDeMonto = (m, monto) => {
+  if (!m || EXCLUIDOS_GANANCIAS.includes(String(m.cedula || '').trim())) return 0;
+  return Math.max(0, Math.round(((monto || 0) / CUPO) * 2) / 2);
+};
+// Cupos del socio en un lapso, según su aporte mensual de ESE lapso
+const cuposDe = (m, ciclo, cuotas) => cuposDeMonto(m, cuotaDe(m, ciclo, cuotas));
 const fmtCupos = (n) => String(n).replace('.', ',');
 // Deuda pendiente de un préstamo activo (cuotas que faltan, con su interés)
 const cuotaPrestamo = (p) => Math.round((FROM_DB(p.monto) * (1 + (p.interes / 100) * p.cuotas)) / p.cuotas);
@@ -239,7 +249,20 @@ const api = {
     return data;
   },
   async createMiembro(m) {
-    const { error } = await supabase.from('miembros').insert(m);
+    const { data, error } = await supabase.from('miembros').insert(m).select('id').single();
+    if (error) throw new Error(error.message);
+    return data;
+  },
+  // Historial del aporte mensual por lapso
+  async getCuotas(filter = {}) {
+    let q = supabase.from('cuotas_miembro').select('*');
+    if (filter.miembro_id) q = q.eq('miembro_id', filter.miembro_id);
+    const { data } = await q;
+    return data || [];
+  },
+  async guardarCuota(miembroId, ciclo, monto) {
+    const { error } = await supabase.from('cuotas_miembro')
+      .upsert({ miembro_id: miembroId, ciclo, monto_mensual: monto, updated_at: new Date().toISOString() }, { onConflict: 'miembro_id,ciclo' });
     if (error) throw new Error(error.message);
   },
   async updateMiembro(id, patch) {
@@ -864,6 +887,7 @@ function MemberDash({ user, config }) {
   const { data: ganancias } = useQuery(() => api.getGanancias(), []);
   const { data: allMiembros } = useQuery(() => api.getMiembros(), []);
   const { data: liquidaciones } = useQuery(() => api.getLiquidaciones({ miembro_id: user.id }), [user.id]);
+  const { data: cuotas } = useQuery(() => api.getCuotas(), []);
 
   if (loading) return <div className="spin">Cargando tu información…</div>;
 
@@ -887,11 +911,11 @@ function MemberDash({ user, config }) {
   // Cupos = aporte mensual / 100.000. Solo cuentan los socios que participan del ciclo actual
   const totalBloques = (allMiembros || [])
     .filter((m) => !m.is_admin && m.activo && enCicloActual(m))
-    .reduce((s, m) => s + cuposDe(m), 0);
+    .reduce((s, m) => s + cuposDe(m, CICLO_ACTUAL, cuotas), 0);
   const totalGanancias = (ganancias || []).filter((g) => enCiclo(g.fecha, CICLO_ACTUAL)).reduce((s, g) => s + FROM_DB(g.monto), 0);
   const saldo = FROM_DB(miembro?.saldo || 0);
   const valorBloque = totalBloques > 0 ? totalGanancias / totalBloques : 0;
-  const misCupos = esNuevoLapso ? 0 : cuposDe(miembro || user);
+  const misCupos = esNuevoLapso ? 0 : cuposDe(miembro || user, CICLO_ACTUAL, cuotas);
   const gananciaEst = Math.round(misCupos * valorBloque);
 
   return (
@@ -968,7 +992,7 @@ function MemberDash({ user, config }) {
         <div className="sb go">
           <div className="si">📅</div>
           <div className="sl">Aporte mensual</div>
-          <div className="sv">{COP(user.monto_mensual || config.monto_mensual)}</div>
+          <div className="sv">{COP(cuotaDe(miembro || user, cicloU, cuotas) || config.monto_mensual)}</div>
         </div>
         <div className="sb a">
           <div className="si">🤝</div>
@@ -1107,6 +1131,7 @@ function AdminDash({ config, setTab, showToast }) {
 ───────────────────────────────────────────────────────────── */
 function MisAportes({ user, config, showToast }) {
   const { data: aportes, refetch } = useQuery(() => api.getAportes({ miembro_id: user.id }), [user.id]);
+  const { data: misCuotas } = useQuery(() => api.getCuotas({ miembro_id: user.id }), [user.id]);
   const [showForm, setShowForm] = useState(false);
   const [mesSel, setMesSel] = useState(mesActual());
   const [file, setFile] = useState(null);
@@ -1128,6 +1153,8 @@ function MisAportes({ user, config, showToast }) {
   const cicloU = cicloDe(user);
   const mesesU = mesesDelCiclo(cicloU);
   const mes = cicloU > CICLO_ACTUAL ? mesesU[0] : mesActual();
+  // Aporte mensual del socio en su lapso
+  const montoCuota = cuotaDe(user, cicloU, misCuotas) || config.monto_mensual;
   const ciclosVer = cicloU > CICLO_ACTUAL
     ? [cicloU]
     : CICLOS_DISPONIBLES.filter((c) => c >= cicloIngresoDe(user));
@@ -1198,7 +1225,7 @@ function MisAportes({ user, config, showToast }) {
       );
       if (aporteRechazado) {
         await api.updateAporte(aporteRechazado.id, {
-          monto: user.monto_mensual || config.monto_mensual,
+          monto: montoCuota,
           fecha: today(),
           comprobante: comp || '—',
           foto_url: fotoUrl,
@@ -1208,7 +1235,7 @@ function MisAportes({ user, config, showToast }) {
       } else {
         await api.createAporte({
           miembro_id: user.id,
-          monto: user.monto_mensual || config.monto_mensual,
+          monto: montoCuota,
           mes: mesSel,
           fecha: today(),
           comprobante: comp || '—',
@@ -1279,7 +1306,7 @@ function MisAportes({ user, config, showToast }) {
           <div className="cs">
             {(aportes || []).some((a) => a.mes === mesSel && a.estado === 'rechazado')
               ? `El comprobante anterior de ${mesSel} fue rechazado. Sube uno nuevo.`
-              : `${COP(user.monto_mensual || config.monto_mensual)} · Sube la foto de tu transferencia`}
+              : `${COP(montoCuota)} · Sube la foto de tu transferencia`}
           </div>
 
           <div className="field" style={{ marginTop: 16 }}>
@@ -1465,7 +1492,8 @@ function AdminAportes({ config, showToast, setLight }) {
     const mesSeleccionado = mesesM[parseInt(mesIdx) - 1];
     if (!mesSeleccionado) { showToast('Número de mes inválido.', 'err'); return; }
 
-    const montoDefault = m.monto_mensual || config.monto_mensual;
+    const cuotasM = await api.getCuotas({ miembro_id: m.id });
+    const montoDefault = cuotaDe(m, cicloDe(m), cuotasM) || config.monto_mensual;
     const montoStr = window.prompt(`Monto en pesos (aporte estándar del socio: ${COP(montoDefault)}):`);
     const monto = parseInt(montoStr || '0');
     if (!monto) return;
@@ -2187,7 +2215,7 @@ function Ganancias({ user, showToast }) {
       </div>
       {!user.is_admin && (
         <div className="al info" style={{ marginTop: 4 }}>
-          Las ganancias del ciclo se reparten por cada $100.000 completos de saldo. Tu parte estimada la ves en "Mi Saldo".
+          Las ganancias del ciclo se reparten por cupos: cada 100.000 COP de aporte mensual es 1 cupo. Tu parte estimada la ves en "Mi Saldo".
         </div>
       )}
     </>
@@ -2200,6 +2228,10 @@ function Ganancias({ user, showToast }) {
 ───────────────────────────────────────────────────────────── */
 function AdminMiembros({ showToast }) {
   const { data: miembros, refetch } = useQuery(() => api.getMiembros(), []);
+  const { data: cuotas, refetch: refetchCuotas } = useQuery(() => api.getCuotas(), []);
+  // El aporte mensual que se edita aquí es el del lapso en inscripción (en noviembre, el que arranca en diciembre).
+  // Los lapsos anteriores no se tocan: quedan en el historial para informes.
+  const lapsoCuota = (m) => Math.max(CICLO_INSCRIPCION, cicloIngresoDe(m));
   const [showForm, setShowForm] = useState(false);
   const formVacio = { nombre: '', cedula: '', saldo: '0', monto_mensual: '0', ciclo_ingreso: String(CICLO_INSCRIPCION) };
   const [form, setForm] = useState(formVacio);
@@ -2214,7 +2246,7 @@ function AdminMiembros({ showToast }) {
     setSaving(true);
     try {
       const ciclo = parseInt(form.ciclo_ingreso) || CICLO_INSCRIPCION;
-      await api.createMiembro({
+      const nuevo = await api.createMiembro({
         nombre: form.nombre.trim(),
         cedula: form.cedula.trim(),
         saldo: parseInt(form.saldo || '0'),
@@ -2224,6 +2256,7 @@ function AdminMiembros({ showToast }) {
         is_admin: false,
         ciclo_ingreso: ciclo,
       });
+      if (nuevo?.id) await api.guardarCuota(nuevo.id, ciclo, parseInt(form.monto_mensual || '0'));
       setShowForm(false);
       setForm(formVacio);
       showToast(`Miembro creado en el lapso ${nombreCiclo(ciclo)}.`);
@@ -2238,6 +2271,20 @@ function AdminMiembros({ showToast }) {
       await api.updateMiembro(m.id, { activo: !m.activo });
       showToast(`Miembro ${!m.activo ? 'activado' : 'desactivado'}.`);
       refetch();
+    } catch (e) { showToast(e.message, 'err'); }
+  };
+
+  const editCuota = async (m, val) => {
+    const monto = parseInt(val || '0');
+    const ciclo = lapsoCuota(m);
+    const actual = cuotaDe(m, ciclo, cuotas);
+    if (isNaN(monto) || monto < 0 || monto === actual) return;
+    if (!window.confirm(`¿Cambiar el aporte mensual de ${m.nombre} a ${COP(monto)} para el lapso ${nombreCiclo(ciclo)}?\n\nLos lapsos anteriores no cambian.`)) { refetchCuotas(); return; }
+    try {
+      await api.guardarCuota(m.id, ciclo, monto);
+      await api.updateMiembro(m.id, { monto_mensual: monto });
+      showToast(`Aporte de ${m.nombre}: ${COP(monto)} desde el lapso ${nombreCiclo(ciclo)}.`);
+      refetch(); refetchCuotas();
     } catch (e) { showToast(e.message, 'err'); }
   };
 
@@ -2316,7 +2363,7 @@ function AdminMiembros({ showToast }) {
         <div className="tw">
           <table>
             <thead>
-              <tr><th>Miembro</th><th>Cédula</th><th>Aporte/mes</th><th>Saldo</th><th>Lapso</th><th>Ingresó</th><th>Estado</th><th></th></tr>
+              <tr><th>Miembro</th><th>Cédula</th><th>Aporte/mes (lapso)</th><th>Saldo</th><th>Lapso</th><th>Ingresó</th><th>Estado</th><th></th></tr>
             </thead>
             <tbody>
               {visibles.map((m) => {
@@ -2326,7 +2373,16 @@ function AdminMiembros({ showToast }) {
                   <tr key={m.id}>
                     <td style={{ fontWeight: 600 }}>{m.nombre}</td>
                     <td style={{ fontFamily: 'monospace', fontSize: 13 }}>{m.cedula}</td>
-                    <td style={{ fontSize: 13, color: 'var(--text2)' }}>{COP(m.monto_mensual || 0)}</td>
+                    <td>
+                      <input type="number" key={`${m.id}-cuota-${cuotaDe(m, lapsoCuota(m), cuotas)}`} defaultValue={cuotaDe(m, lapsoCuota(m), cuotas)}
+                        onBlur={(e) => editCuota(m, e.target.value)}
+                        style={{ width: 120, padding: '6px 10px', background: 'var(--surface2)', border: '1.5px solid var(--border)', borderRadius: 'var(--rs)', color: 'var(--text)', fontSize: 13, fontFamily: 'Outfit,sans-serif' }} />
+                      <div style={{ fontSize: 10, color: 'var(--text3)', marginTop: 2 }}>
+                        Lapso {nombreCiclo(lapsoCuota(m))}
+                        {lapsoCuota(m) > CICLO_ACTUAL && cicloIngresoDe(m) <= CICLO_ACTUAL && cuotaDe(m, CICLO_ACTUAL, cuotas) !== cuotaDe(m, lapsoCuota(m), cuotas) &&
+                          <> · hoy {COP(cuotaDe(m, CICLO_ACTUAL, cuotas))}</>}
+                      </div>
+                    </td>
                     <td>
                       <input type="number" defaultValue={FROM_DB(m.saldo)}
                         onBlur={(e) => editSaldo(m, e.target.value)}
@@ -2716,7 +2772,7 @@ function Alianzas({ user, showToast }) {
             <div className="field"><label>Nombre del negocio</label><input value={form.nombre} onChange={e => setForm({ ...form, nombre: e.target.value })} placeholder="Restaurante La Palma, Peluqueria Style..." /></div>
             <div className="field"><label>Categoria</label><input value={form.categoria} onChange={e => setForm({ ...form, categoria: e.target.value })} placeholder="Restaurante, Salud, Moda, Tecnologia..." /></div>
             <div className="field ff"><label>Descripcion del beneficio</label><input value={form.descripcion} onChange={e => setForm({ ...form, descripcion: e.target.value })} placeholder="10% de descuento en todos los platos del menu..." /></div>
-            <div className="field"><label>Descuento</label><input value={form.descuento} onChange={e => setForm({ ...form, descuento: e.target.value })} placeholder="10%, 2x1, $20.000 off..." /></div>
+            <div className="field"><label>Descuento</label><input value={form.descuento} onChange={e => setForm({ ...form, descuento: e.target.value })} placeholder="10%, 2x1, 20.000 COP de descuento..." /></div>
             <div className="field"><label>Codigo exclusivo</label><input value={form.codigo} onChange={e => setForm({ ...form, codigo: e.target.value })} placeholder="CASHDAVE10, FONDO2026..." /></div>
             <div className="field ff"><label>URL del logo (opcional)</label><input value={form.logo_url} onChange={e => setForm({ ...form, logo_url: e.target.value })} placeholder="https://..." /></div>
           </div>
@@ -3320,7 +3376,10 @@ function AdminCierreCiclo({ showToast }) {
   const { data: ganancias } = useQuery(() => api.getGanancias(), []);
   const { data: prestamos } = useQuery(() => api.getPrestamos(), []);
   const { data: aportes } = useQuery(() => api.getAportes(), []);
+  const { data: cuotas, refetch: refetchCuotas } = useQuery(() => api.getCuotas(), []);
   const [continuan, setContinuan] = useState({});
+  // Aporte mensual que cada socio tendrá en el lapso que arranca (solo si se cambia aquí)
+  const [montosNuevos, setMontosNuevos] = useState({});
   const [cerrando, setCerrando] = useState(false);
   const [verLiq, setVerLiq] = useState(null);
   const { data: liqVista } = useQuery(
@@ -3354,7 +3413,11 @@ function AdminCierreCiclo({ showToast }) {
     const saldoCierre = saldoActual - nuevo;
     const prests = (prestamos || []).filter((p) => p.miembro_id === m.id && p.estado === 'activo');
     const deuda = prests.reduce((s, p) => s + deudaPrestamo(p), 0);
-    return { m, saldoActual, nuevo, saldoCierre, bloques: cuposDe(m), prests, deuda };
+    // Cupos con el aporte mensual de ESTE lapso (historial), no con el del lapso nuevo
+    const montoCiclo = cuotaDe(m, ai, cuotas);
+    const cuotaSig = (cuotas || []).find((c) => c.miembro_id === m.id && Number(c.ciclo) === ai + 1);
+    const montoSiguiente = montosNuevos[m.id] ?? (cuotaSig ? FROM_DB(cuotaSig.monto_mensual) : montoCiclo);
+    return { m, saldoActual, nuevo, saldoCierre, montoCiclo, montoSiguiente, bloques: cuposDeMonto(m, montoCiclo), prests, deuda };
   });
   const totalBloques = base.reduce((s, r) => s + r.bloques, 0);
   const valorBloque = totalBloques > 0 ? totalGanancias / totalBloques : 0;
@@ -3406,6 +3469,8 @@ function AdminCierreCiclo({ showToast }) {
           decision: f.decision,
           monto_entregar: f.entregar,
           saldo_nuevo_ciclo: f.saldoNuevo,
+          monto_mensual: f.montoCiclo,
+          monto_nuevo: f.montoSiguiente,
         })),
         p_prestamos: filas.flatMap((f) => f.prests.map((p) => ({
           id: p.id,
@@ -3415,16 +3480,18 @@ function AdminCierreCiclo({ showToast }) {
       });
       showToast(`✅ Ciclo ${nombreCiclo(ai)} cerrado.`);
       setContinuan({});
+      setMontosNuevos({});
       refetchCiclos();
       refetchMiembros();
+      refetchCuotas();
     } catch (e) {
       showToast('No se cerró el ciclo: ' + e.message, 'err');
     } finally { setCerrando(false); }
   };
 
   const descargarCSV = (rows, nombre) => {
-    const enc = ['Socio', 'Cedula', 'Saldo cierre', 'Cupos', 'Ganancia', 'Descuento prestamo', 'Total', 'Decision', 'Entregar', 'Saldo nuevo ciclo'];
-    const lineas = rows.map((r) => [r.miembros?.nombre, r.miembros?.cedula, r.saldo_final, r.bloques, r.ganancia, r.deuda_prestamo, r.total, r.decision, r.monto_entregar, r.saldo_nuevo_ciclo]
+    const enc = ['Socio', 'Cedula', 'Aporte mensual', 'Saldo cierre', 'Cupos', 'Ganancia', 'Descuento prestamo', 'Total', 'Decision', 'Entregar', 'Saldo nuevo ciclo'];
+    const lineas = rows.map((r) => [r.miembros?.nombre, r.miembros?.cedula, r.monto_mensual ?? '', r.saldo_final, r.bloques, r.ganancia, r.deuda_prestamo, r.total, r.decision, r.monto_entregar, r.saldo_nuevo_ciclo]
       .map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(','));
     const blob = new Blob(['﻿' + [enc.join(','), ...lineas].join('\n')], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -3469,11 +3536,11 @@ function AdminCierreCiclo({ showToast }) {
 
           <div className="card">
             <div className="ct">Liquidación por socio</div>
-            <div className="cs">Marca "Continúa" solo para los socios que autorizaste a dejar su saldo acumulando.</div>
+            <div className="cs">Marca "Continúa" solo para los socios que autorizaste a dejar su saldo acumulando. En "Aporte {nombreCiclo(ai + 1)}" cambia el monto mensual de quien lo pidió para el lapso nuevo; el aporte de este lapso queda guardado en el historial.</div>
             <div className="tw" style={{ marginTop: 12 }}>
               <table>
                 <thead>
-                  <tr><th>Socio</th><th>Saldo</th><th>Cupos</th><th>Ganancia</th><th>Préstamo</th><th>Total</th><th>Continúa</th></tr>
+                  <tr><th>Socio</th><th>Aporte/mes</th><th>Saldo</th><th>Cupos</th><th>Ganancia</th><th>Préstamo</th><th>Total</th><th>Continúa</th><th>Aporte {nombreCiclo(ai + 1)}</th></tr>
                 </thead>
                 <tbody>
                   {filas.map((f) => (
@@ -3482,6 +3549,7 @@ function AdminCierreCiclo({ showToast }) {
                         {f.m.nombre}
                         {f.nuevo > 0 && <div style={{ fontSize: 11, color: 'var(--text3)' }}>+ {COP(f.nuevo)} ya aportado al nuevo ciclo</div>}
                       </td>
+                      <td style={{ fontSize: 13, color: 'var(--text2)' }}>{COP(f.montoCiclo)}</td>
                       <td>{COP(f.saldoCierre)}</td>
                       <td style={{ textAlign: 'center' }}>{fmtCupos(f.bloques)}</td>
                       <td style={{ color: 'var(--green2)' }}>{COP(f.ganancia)}</td>
@@ -3491,6 +3559,12 @@ function AdminCierreCiclo({ showToast }) {
                         <input type="checkbox" checked={!!continuan[f.m.id]}
                           onChange={(e) => setContinuan({ ...continuan, [f.m.id]: e.target.checked })}
                           style={{ width: 18, height: 18, cursor: 'pointer' }} />
+                      </td>
+                      <td>
+                        <input type="number" min="0" step="50000" value={f.montoSiguiente}
+                          onChange={(e) => setMontosNuevos({ ...montosNuevos, [f.m.id]: Math.max(0, parseInt(e.target.value || '0')) })}
+                          style={{ width: 120, padding: '6px 10px', background: 'var(--surface2)', border: `1.5px solid ${f.montoSiguiente !== f.montoCiclo ? 'var(--gold)' : 'var(--border)'}`, borderRadius: 'var(--rs)', color: 'var(--text)', fontSize: 13 }} />
+                        {f.montoSiguiente !== f.montoCiclo && <div style={{ fontSize: 10, color: 'var(--gold2)' }}>cambia ({fmtCupos(cuposDeMonto(f.m, f.montoSiguiente))} cupos)</div>}
                       </td>
                     </tr>
                   ))}
