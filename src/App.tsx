@@ -1047,11 +1047,18 @@ function AdminDash({ config, setTab, showToast }) {
   const { data: prestamos } = useQuery(() => api.getPrestamos(), []);
   const { data: inversiones } = useQuery(() => api.getInversiones(), []);
   const { data: ganancias } = useQuery(() => api.getGanancias(), []);
+  const { data: ciclos } = useQuery(() => api.getCiclos(), []);
+  const { data: liquidaciones } = useQuery(() => api.getLiquidaciones(), []);
+  // Vista: un lapso (año de inicio) o "general" (todos los lapsos juntos)
+  const [vista, setVista] = useState(String(CICLO_ACTUAL));
+
+  const esGeneral = vista === 'general';
+  const ai = esGeneral ? CICLO_ACTUAL : parseInt(vista);
+  const esVigente = !esGeneral && ai === CICLO_ACTUAL;
+  const cerrados = new Set((ciclos || []).map((c) => c.anio_inicio));
 
   const activosTodos = (miembros || []).filter((m) => !m.is_admin && m.activo);
-  // Socios del lapso que está corriendo hoy
   const activos = activosTodos.filter(enCicloActual);
-  // Inscritos al próximo lapso (aún no empieza)
   const inscritosProx = activosTodos.filter((m) => !enCicloActual(m));
   const mes = mesActual();
   const pagadosMes = new Set(
@@ -1059,69 +1066,214 @@ function AdminDash({ config, setTab, showToast }) {
   ).size;
   const pendientesConf = (aportes || []).filter((a) => a.estado === 'pendiente').length;
   const totalSaldos = activosTodos.reduce((s, m) => s + FROM_DB(m.saldo), 0);
-  const totalInv = (inversiones || []).filter((i) => i.estado === 'activo').reduce((s, i) => s + FROM_DB(i.monto), 0);
-  const totalPrest = (prestamos || []).filter((p) => p.estado === 'activo').reduce((s, p) => s + FROM_DB(p.monto), 0);
-  const totalGanancias = (ganancias || []).filter((g) => enCiclo(g.fecha, CICLO_ACTUAL)).reduce((s, g) => s + FROM_DB(g.monto), 0);
+  const invActivas = (inversiones || []).filter((i) => i.estado === 'activo');
+  const totalInv = invActivas.reduce((s, i) => s + FROM_DB(i.monto), 0);
+  const prestActivos = (prestamos || []).filter((p) => p.estado === 'activo');
+  const totalPrest = prestActivos.reduce((s, p) => s + FROM_DB(p.monto), 0);
+
+  // Resumen de un lapso: lo aportado, lo ganado y la serie mes a mes
+  const confirmados = (aportes || []).filter((a) => a.estado === 'confirmado');
+  const resumenDe = (c) => {
+    const meses = mesesDelCiclo(c);
+    const ap = confirmados.filter((a) => meses.includes(a.mes));
+    const porMes = meses.map((mm) => ap.filter((a) => a.mes === mm).reduce((s, a) => s + FROM_DB(a.monto), 0));
+    const gan = (ganancias || []).filter((g) => enCiclo(g.fecha, c));
+    const ganPorMes = meses.map((mm) => gan.filter((g) => (g.fecha || '').slice(0, 7) === ymDeMes(mm)).reduce((s, g) => s + FROM_DB(g.monto), 0));
+    const cierre = (ciclos || []).find((x) => x.anio_inicio === c);
+    const liqs = cierre ? (liquidaciones || []).filter((l) => l.ciclo_id === cierre.id) : [];
+    return {
+      c, porMes, ganPorMes,
+      aportado: porMes.reduce((s, v) => s + v, 0),
+      ganado: ganPorMes.reduce((s, v) => s + v, 0),
+      socios: new Set(ap.map((a) => a.miembro_id)).size,
+      cierre,
+      entregado: liqs.reduce((s, l) => s + FROM_DB(l.monto_entregar), 0),
+      continuan: liqs.filter((l) => l.decision === 'continuar').length,
+      prestado: (prestamos || []).filter((p) => enCiclo(p.fecha, c)).reduce((s, p) => s + FROM_DB(p.monto), 0),
+    };
+  };
+  const lapsosAsc = [...CICLOS_DISPONIBLES].sort((a, b) => a - b);
+  const resumenes = lapsosAsc.map(resumenDe);
+  const r = resumenDe(ai);
+  const sinCerrar = lapsosAsc.filter((c) => c < CICLO_ACTUAL && !cerrados.has(c));
+
+  const totalAportadoGral = resumenes.reduce((s, x) => s + x.aportado, 0);
+  const totalGananciasGral = (ganancias || []).reduce((s, g) => s + FROM_DB(g.monto), 0);
+  const maxAport = Math.max(...resumenes.map((x) => x.aportado), 1);
+
+  const corto = (v) => (v >= 1000000 ? `${(v / 1000000).toFixed(1).replace('.', ',')}M` : v >= 1000 ? `${Math.round(v / 1000)}k` : v > 0 ? String(v) : '');
+  const Barras = ({ valores, etiquetas, color }) => {
+    const mx = Math.max(...valores, 1);
+    return (
+      <div className="cbw">
+        {valores.map((v, i) => (
+          <div key={i} className="cbc">
+            <div style={{ fontSize: 9, color: 'var(--text3)', whiteSpace: 'nowrap' }}>{corto(v)}</div>
+            <div className="cbr" style={{ height: `${Math.max((v / mx) * 100, 4)}%`, ...(color ? { background: color } : {}) }} />
+            <div className="cbl">{etiquetas[i]}</div>
+          </div>
+        ))}
+      </div>
+    );
+  };
+
+  const chip = (id, label) => (
+    <button key={id} className={`btn sm ${vista === id ? 'primary' : 'ghost'}`} onClick={() => setVista(id)}>{label}</button>
+  );
 
   return (
     <>
       <div className="ph">
         <h2>Panel General</h2>
-        <p>{mes} · Lapso {nombreCiclo(CICLO_ACTUAL)} · {activos.length} socios activos</p>
+        <p>
+          {esGeneral
+            ? `Todos los lapsos · ${lapsosAsc.length} lapso(s) desde ${nombreCiclo(PRIMER_CICLO)}`
+            : esVigente
+              ? `${mes} · Lapso vigente ${nombreCiclo(CICLO_ACTUAL)} · ${activos.length} socios activos`
+              : `Lapso ${nombreCiclo(ai)} · ${r.cierre ? `cerrado el ${r.cierre.fecha_cierre}` : 'sin cerrar'}`}
+        </p>
       </div>
 
-      {pendientesConf > 0 && (
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 16 }}>
+        {chip(String(CICLO_ACTUAL), `Vigente ${nombreCiclo(CICLO_ACTUAL)}`)}
+        {CICLOS_DISPONIBLES.filter((c) => c !== CICLO_ACTUAL).map((c) => chip(String(c), nombreCiclo(c)))}
+        {chip('general', 'General')}
+      </div>
+
+      {sinCerrar.length > 0 && (
+        <div className="al warn" style={{ cursor: 'pointer' }} onClick={() => setTab('cierre')}>
+          🔒 El lapso <strong>{sinCerrar.map(nombreCiclo).join(', ')}</strong> aún no está cerrado: sus saldos siguen en las cuentas de los socios ({COP(totalSaldos)} en total) → <u>ir a Cierre de ciclo</u>
+        </div>
+      )}
+
+      {esVigente && pendientesConf > 0 && (
         <div className="al warn" style={{ cursor: 'pointer' }} onClick={() => setTab('aportes')}>
           ⚠️ <strong>{pendientesConf} aporte(s)</strong> esperan confirmación → <u>ir a Aportes</u>
         </div>
       )}
 
-      {inscritosProx.length > 0 && (
+      {esVigente && inscritosProx.length > 0 && (
         <div className="al info" style={{ cursor: 'pointer' }} onClick={() => setTab('miembros')}>
           🆕 <strong>{inscritosProx.length} socio(s) nuevos</strong> inscritos al lapso {nombreCiclo(CICLO_ACTUAL + 1)} (arranca el 1 de diciembre) → <u>ver Miembros</u>
         </div>
       )}
 
+      {/* ── Resumen principal (cambia según la vista) ── */}
       <div className="bh">
-        <div className="bh-lbl">Capital Total Administrado</div>
-        <div className="bh-amt">{COP(totalSaldos + totalInv)}</div>
+        <div className="bh-lbl">{esGeneral ? 'Aportado en todos los lapsos' : esVigente ? `Aportado en el lapso vigente ${nombreCiclo(ai)}` : `Aportado en el lapso ${nombreCiclo(ai)}`}</div>
+        <div className="bh-amt">{COP(esGeneral ? totalAportadoGral : r.aportado)}</div>
         <div className="bh-meta">
-          <div className="bh-mi"><label>Saldos socios</label><span>{COP(totalSaldos)}</span></div>
-          <div className="bh-mi"><label>En inversiones</label><span>{COP(totalInv)}</span></div>
-          <div className="bh-mi"><label>Prestado</label><span>{COP(totalPrest)}</span></div>
-          <div className="bh-mi"><label>Total ganancias</label><span>{COP(totalGanancias)}</span></div>
+          {esGeneral ? (
+            <>
+              <div className="bh-mi"><label>Ganancias totales</label><span>{COP(totalGananciasGral)}</span></div>
+              <div className="bh-mi"><label>Lapsos cerrados</label><span>{cerrados.size}</span></div>
+              <div className="bh-mi"><label>En inversiones (hoy)</label><span>{COP(totalInv)}</span></div>
+              <div className="bh-mi"><label>Prestado (hoy)</label><span>{COP(totalPrest)}</span></div>
+            </>
+          ) : esVigente ? (
+            <>
+              <div className="bh-mi"><label>Ganancias del lapso</label><span>{COP(r.ganado)}</span></div>
+              <div className="bh-mi"><label>Socios que aportaron</label><span>{r.socios}</span></div>
+              <div className="bh-mi"><label>En inversiones</label><span>{COP(totalInv)}</span></div>
+              <div className="bh-mi"><label>Prestado</label><span>{COP(totalPrest)}</span></div>
+            </>
+          ) : (
+            <>
+              <div className="bh-mi"><label>Ganancias del lapso</label><span>{COP(r.ganado)}</span></div>
+              <div className="bh-mi"><label>Socios que aportaron</label><span>{r.socios}</span></div>
+              <div className="bh-mi"><label>Prestado en el lapso</label><span>{COP(r.prestado)}</span></div>
+              <div className="bh-mi"><label>{r.cierre ? 'Entregado al cierre' : 'Estado'}</label><span>{r.cierre ? COP(r.entregado) : 'Sin cerrar'}</span></div>
+            </>
+          )}
         </div>
       </div>
 
-      <div className="sg">
-        <div className="sb g"><div className="si">✅</div><div className="sl">Pagaron este mes</div><div className="sv">{pagadosMes}/{activos.length}</div></div>
-        <div className="sb r"><div className="si">⏳</div><div className="sl">Pendientes confirmar</div><div className="sv">{pendientesConf}</div></div>
-        <div className="sb a"><div className="si">🤝</div><div className="sl">Préstamos activos</div><div className="sv">{(prestamos || []).filter((p) => p.estado === 'activo').length}</div></div>
-        <div className="sb go"><div className="si">💰</div><div className="sl">Ganancias totales</div><div className="sv" style={{ fontSize: 16 }}>{COP(totalGanancias)}</div></div>
-      </div>
+      {/* ── Vista de un lapso: gráficas mes a mes ── */}
+      {!esGeneral && (
+        <>
+          {esVigente && (
+            <div className="sg">
+              <div className="sb g"><div className="si">✅</div><div className="sl">Pagaron este mes</div><div className="sv">{pagadosMes}/{activos.length}</div></div>
+              <div className="sb r"><div className="si">⏳</div><div className="sl">Pendientes confirmar</div><div className="sv">{pendientesConf}</div></div>
+              <div className="sb a"><div className="si">🤝</div><div className="sl">Préstamos activos</div><div className="sv">{prestActivos.length}</div></div>
+              <div className="sb go"><div className="si">💰</div><div className="sl">Ganancias del lapso</div><div className="sv" style={{ fontSize: 16 }}>{COP(r.ganado)}</div></div>
+            </div>
+          )}
+          {!esVigente && r.cierre && (
+            <div className="sg">
+              <div className="sb go"><div className="si">🧱</div><div className="sl">Ganancia por cupo</div><div className="sv" style={{ fontSize: 16 }}>{COP(Math.round(r.cierre.valor_bloque || 0))}</div></div>
+              <div className="sb a"><div className="si">💵</div><div className="sl">Entregado</div><div className="sv" style={{ fontSize: 16 }}>{COP(r.entregado)}</div></div>
+              <div className="sb p"><div className="si">🔁</div><div className="sl">Continuaron</div><div className="sv">{r.continuan}</div></div>
+            </div>
+          )}
+          <div className="card">
+            <div className="ct">Aportes por mes — {nombreCiclo(ai)}</div>
+            <Barras valores={r.porMes} etiquetas={MESES_ABR} />
+          </div>
+          <div className="card">
+            <div className="ct">Ganancias por mes — {nombreCiclo(ai)}</div>
+            <Barras valores={r.ganPorMes} etiquetas={MESES_ABR} color="linear-gradient(180deg,var(--gold),var(--green))" />
+          </div>
+        </>
+      )}
 
-      <div className="card">
-        <div className="ct">Estado Aportes — {mes}</div>
-        {activos.length === 0 ? (
-          <div className="empty"><div className="ei">👥</div>Sin socios registrados.</div>
-        ) : (
-          activos.map((m) => {
-            const a = mejorAporte((aportes || []).filter((ap) => ap.miembro_id === m.id && ap.mes === mes));
-            return (
-              <div className="mr" key={m.id}>
-                <div className="mav">{initials(m.nombre)}</div>
-                <div className="mi2">
-                  <div className="nm">{m.nombre}</div>
-                  <div className="mt">CC {m.cedula}</div>
+      {/* ── Vista general: comparación de lapsos ── */}
+      {esGeneral && (
+        <div className="card">
+          <div className="ct">Comparación de lapsos</div>
+          <div className="tw" style={{ marginTop: 12 }}>
+            <table>
+              <thead><tr><th>Lapso</th><th>Aportado</th><th>Ganancias</th><th>Socios</th><th>Estado</th></tr></thead>
+              <tbody>
+                {[...resumenes].reverse().map((x) => (
+                  <tr key={x.c} style={{ cursor: 'pointer' }} onClick={() => setVista(String(x.c))}>
+                    <td style={{ fontWeight: 600 }}>{nombreCiclo(x.c)}{x.c === CICLO_ACTUAL && <span className="badge bb" style={{ marginLeft: 6 }}>vigente</span>}</td>
+                    <td>
+                      {COP(x.aportado)}
+                      <div className="pb"><div className="pf" style={{ width: `${(x.aportado / maxAport) * 100}%` }} /></div>
+                    </td>
+                    <td style={{ color: 'var(--green2)' }}>{COP(x.ganado)}</td>
+                    <td>{x.socios}</td>
+                    <td><span className={`badge ${x.cierre ? 'bg' : 'bgo'}`}>{x.cierre ? 'Cerrado' : x.c === CICLO_ACTUAL ? 'En curso' : 'Sin cerrar'}</span></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+      {esGeneral && lapsosAsc.length > 1 && (
+        <div className="card">
+          <div className="ct">Aportado por lapso</div>
+          <Barras valores={resumenes.map((x) => x.aportado)} etiquetas={resumenes.map((x) => nombreCiclo(x.c))} />
+        </div>
+      )}
+
+      {/* ── Estado de aportes del mes: solo en el lapso vigente ── */}
+      {esVigente && (
+        <div className="card">
+          <div className="ct">Estado Aportes — {mes}</div>
+          {activos.length === 0 ? (
+            <div className="empty"><div className="ei">👥</div>Sin socios registrados.</div>
+          ) : (
+            activos.map((m) => {
+              const a = mejorAporte((aportes || []).filter((ap) => ap.miembro_id === m.id && ap.mes === mes));
+              return (
+                <div className="mr" key={m.id}>
+                  <div className="mav">{initials(m.nombre)}</div>
+                  <div className="mi2">
+                    <div className="nm">{m.nombre}</div>
+                    <div className="mt">CC {m.cedula}</div>
+                  </div>
+                  <span className={`badge ${a ? (a.estado === 'confirmado' ? 'bg' : 'bgo') : 'br'}`}>
+                    {a ? (a.estado === 'confirmado' ? '✓ Pagado' : '⏳ Pendiente') : '✗ Sin pagar'}
+                  </span>
                 </div>
-                <span className={`badge ${a ? (a.estado === 'confirmado' ? 'bg' : 'bgo') : 'br'}`}>
-                  {a ? (a.estado === 'confirmado' ? '✓ Pagado' : '⏳ Pendiente') : '✗ Sin pagar'}
-                </span>
-              </div>
-            );
-          })
-        )}
-      </div>
+              );
+            })
+          )}
+        </div>
+      )}
     </>
   );
 }
@@ -3381,6 +3533,9 @@ function AdminCierreCiclo({ showToast }) {
   // Aporte mensual que cada socio tendrá en el lapso que arranca (solo si se cambia aquí)
   const [montosNuevos, setMontosNuevos] = useState({});
   const [cerrando, setCerrando] = useState(false);
+  // Confirmación dentro de la app (window.confirm se bloquea en el celular / app instalada)
+  const [confirmando, setConfirmando] = useState(false);
+  const [errorCierre, setErrorCierre] = useState('');
   const [verLiq, setVerLiq] = useState(null);
   const { data: liqVista } = useQuery(
     () => (verLiq ? api.getLiquidaciones({ ciclo_id: verLiq }) : Promise.resolve([])),
@@ -3442,15 +3597,16 @@ function AdminCierreCiclo({ showToast }) {
   const nContinuan = filas.filter((f) => f.decision === 'continuar').length;
   const bloqueado = yaCerrado || pendientesCiclo.length > 0 || negativos.length > 0 || cerrando || !miembros;
 
+  // Motivos por los que el botón está bloqueado (se muestran en pantalla)
+  const motivos = [];
+  if (!miembros || !aportes || !ciclos) motivos.push('Cargando datos…');
+  if (pendientesCiclo.length > 0) motivos.push(`Hay ${pendientesCiclo.length} aporte(s) pendientes de este ciclo: confírmalos o recházalos en "Aportes".`);
+  if (negativos.length > 0) motivos.push(`${negativos.map((f) => f.m.nombre).join(', ')}: la deuda del préstamo supera su saldo más ganancia.`);
+
   const cerrar = async () => {
     if (bloqueado) return;
-    const msg =
-      `¿Cerrar el ciclo ${nombreCiclo(ai)}?\n\n` +
-      `• Ganancias a repartir: ${COP(totalGanancias)} (${COP(Math.round(valorBloque))} por cupo · ${fmtCupos(totalBloques)} cupos)\n` +
-      `• Socios que se liquidan: ${filas.length - nContinuan} — total a entregar ${COP(totalEntregar)}\n` +
-      `• Socios que continúan: ${nContinuan} — ${COP(totalSigue)} siguen en el fondo\n\n` +
-      `Esta acción NO se puede deshacer.`;
-    if (!window.confirm(msg)) return;
+    setConfirmando(false);
+    setErrorCierre('');
     setCerrando(true);
     try {
       await api.cerrarCiclo({
@@ -3479,13 +3635,16 @@ function AdminCierreCiclo({ showToast }) {
         }))),
       });
       showToast(`✅ Ciclo ${nombreCiclo(ai)} cerrado.`);
+      setErrorCierre('');
       setContinuan({});
       setMontosNuevos({});
       refetchCiclos();
       refetchMiembros();
       refetchCuotas();
     } catch (e) {
-      showToast('No se cerró el ciclo: ' + e.message, 'err');
+      const msg = 'No se cerró el ciclo: ' + (e?.message || 'error desconocido');
+      setErrorCierre(msg);
+      showToast(msg, 'err');
     } finally { setCerrando(false); }
   };
 
@@ -3571,11 +3730,36 @@ function AdminCierreCiclo({ showToast }) {
                 </tbody>
               </table>
             </div>
-            <button className="btn danger" style={{ marginTop: 16 }} onClick={cerrar} disabled={bloqueado}>
+            {motivos.length > 0 && (
+              <div className="al err" style={{ marginTop: 16, marginBottom: 0, flexDirection: 'column' }}>
+                <strong>El botón está bloqueado porque:</strong>
+                {motivos.map((t, i) => <div key={i}>• {t}</div>)}
+              </div>
+            )}
+            {errorCierre && <div className="al err" style={{ marginTop: 12, marginBottom: 0 }}>⛔ {errorCierre}</div>}
+            <button className="btn danger" style={{ marginTop: 16 }} onClick={() => setConfirmando(true)} disabled={bloqueado}>
               {cerrando ? 'Cerrando…' : `🔒 Cerrar ciclo ${nombreCiclo(ai)}`}
             </button>
           </div>
         </>
+      )}
+
+      {confirmando && (
+        <div className="lb" style={{ cursor: 'default' }} onClick={() => setConfirmando(false)}>
+          <div className="card" style={{ maxWidth: 460, width: '100%', marginBottom: 0, borderTop: '3px solid var(--red)' }} onClick={(e) => e.stopPropagation()}>
+            <div className="ct">¿Cerrar el ciclo {nombreCiclo(ai)}?</div>
+            <div style={{ fontSize: 14, color: 'var(--text2)', lineHeight: 1.7, marginTop: 10 }}>
+              • Ganancias a repartir: <strong>{COP(totalGanancias)}</strong> ({COP(Math.round(valorBloque))} por cupo · {fmtCupos(totalBloques)} cupos)<br />
+              • Socios que se liquidan: <strong>{filas.length - nContinuan}</strong> — total a entregar <strong>{COP(totalEntregar)}</strong><br />
+              • Socios que continúan: <strong>{nContinuan}</strong> — {COP(totalSigue)} siguen en el fondo
+            </div>
+            <div className="al warn" style={{ marginTop: 14, marginBottom: 0 }}>Esta acción NO se puede deshacer.</div>
+            <div style={{ display: 'flex', gap: 10, marginTop: 16 }}>
+              <button className="btn danger" onClick={cerrar} disabled={cerrando}>Sí, cerrar ciclo</button>
+              <button className="btn ghost" onClick={() => setConfirmando(false)}>Cancelar</button>
+            </div>
+          </div>
+        </div>
       )}
 
       {(ciclos || []).length > 0 && (
